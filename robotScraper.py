@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 import argparse
+import gzip
+import html
 import json
 import os
+import re
 import sys
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urljoin, urlparse
 
@@ -14,6 +18,8 @@ __version__ = "2.0.0"
 USE_COLOR = sys.stderr.isatty() and not os.environ.get("NO_COLOR")
 QUIET = False
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+SITEMAP_PATHS = ("/sitemap.xml", "/sitemap_index.xml", "/sitemap-index.xml", "/sitemap.xml.gz", "/sitemap.txt")
+LOC = re.compile(r"<loc>\s*(?:<!\[CDATA\[)?\s*(.*?)\s*(?:\]\]>)?\s*</loc>", re.I | re.S)
 
 
 def paint(code):
@@ -28,7 +34,7 @@ BOLD, DIM, RED, GREEN, YELLOW, CYAN, MAGENTA, RESET = (
 def banner():
     print(
         f"\n  {BOLD}robotScraper{RESET} {DIM}v{__version__}{RESET}\n"
-        f"  {DIM}robots.txt paths to live urls · github.com/robotshell{RESET}\n",
+        f"  {DIM}robots.txt and sitemap paths to live urls · github.com/robotshell{RESET}\n",
         file=sys.stderr,
     )
 
@@ -104,6 +110,32 @@ def parse_robots(text):
     return rules, sitemaps
 
 
+def parse_sitemap(raw):
+    if raw[:2] == b"\x1f\x8b":
+        try:
+            raw = gzip.decompress(raw)
+        except (OSError, EOFError):
+            return None, []
+    text = raw.decode("utf-8", "replace")
+    head = text[:2000].lower()
+
+    if "<sitemapindex" in head:
+        return "index", [html.unescape(u) for u in LOC.findall(text)]
+    if "<urlset" in head:
+        return "urlset", [html.unescape(u) for u in LOC.findall(text)]
+    if text.lstrip().startswith("<"):
+        return None, []
+
+    lines = [l.strip() for l in text.splitlines()]
+    urls = [l for l in lines if l.startswith(("http://", "https://"))]
+    return ("urlset", urls) if urls else (None, [])
+
+
+def in_scope(url, host):
+    target = urlparse(url).hostname or ""
+    return target == host or target.endswith("." + host)
+
+
 def to_path(rule):
     path = rule.rstrip("$")
     while path.endswith("*"):
@@ -173,12 +205,47 @@ class Scanner:
                 bodies.append(snap.text)
         return bodies
 
-    def probe(self, url):
+    def sitemaps(self, base, declared):
+        host = urlparse(base).hostname
+        queue = deque(declared)
+        queue.extend(base + p for p in SITEMAP_PATHS)
+        visited, found, urls = set(), [], []
+
+        while queue and len(visited) < self.opts.sitemap_max:
+            sm = queue.popleft()
+            if sm in visited:
+                continue
+            visited.add(sm)
+
+            r = self.get(sm)
+            if r is None or r.status_code != 200:
+                continue
+            kind, locs = parse_sitemap(r.content)
+            if not kind:
+                continue
+
+            found.append(sm)
+            if kind == "index":
+                queue.extend(l for l in locs if l not in visited)
+                continue
+
+            for loc in locs:
+                if not self.opts.all_hosts and not in_scope(loc, host):
+                    continue
+                urls.append(loc)
+                if len(urls) >= self.opts.sitemap_limit:
+                    return found, list(dict.fromkeys(urls)), True
+
+        return found, list(dict.fromkeys(urls)), False
+
+    def probe(self, job):
+        url, source = job
         r = self.get(url, allow_redirects=False)
         if r is None:
             return None
         return {
             "url": url,
+            "source": source,
             "status": r.status_code,
             "length": len(r.content),
             "location": r.headers.get("Location", ""),
@@ -187,7 +254,8 @@ class Scanner:
 
 def show(result):
     code = result["status"]
-    line = f"{status_color(code)}[{code}]{RESET} {result['url']} {DIM}{result['length']}b{RESET}"
+    tag = "robots " if result["source"] == "robots" else "sitemap"
+    line = f"{status_color(code)}[{code}]{RESET} {DIM}{tag}{RESET} {result['url']} {DIM}{result['length']}b{RESET}"
     if result["location"]:
         line += f" {DIM}->{RESET} {result['location']}"
     if QUIET:
@@ -218,11 +286,6 @@ def scan(target, scanner, opts):
             rules.setdefault(path, kind)
         sitemaps += [x for x in s if x not in sitemaps]
 
-    if not rules:
-        if texts:
-            warn("no allow or disallow rules")
-        return {"target": base, "robots": bool(body), "sitemaps": sitemaps, "patterns": [], "results": []}
-
     paths, patterns = [], []
     for rule in rules:
         path = to_path(rule)
@@ -232,15 +295,36 @@ def scan(target, scanner, opts):
             patterns.append(rule)
     paths = sorted(set(paths))
 
-    allowed = sum(1 for k in rules.values() if k == "allow")
-    info(f"{len(rules)} rules ({allowed} allow, {len(rules) - allowed} disallow), probing {len(paths)} paths")
-    for s in sitemaps:
-        log("~", DIM, f"sitemap {s}")
+    if rules:
+        allowed = sum(1 for k in rules.values() if k == "allow")
+        info(f"{len(rules)} rules ({allowed} allow, {len(rules) - allowed} disallow)")
+    elif texts:
+        warn("no allow or disallow rules")
+
+    jobs = [(urljoin(base + "/", p.lstrip("/")), "robots") for p in paths]
+
+    found, sm_urls = [], []
+    if not opts.no_sitemap:
+        found, sm_urls, capped = scanner.sitemaps(base, sitemaps)
+        for s in found:
+            log("~", DIM, f"sitemap {s}")
+        if found:
+            good(f"{len(sm_urls)} urls from {len(found)} sitemaps")
+            if capped:
+                warn(f"sitemap limit reached ({opts.sitemap_limit}), use --sitemap-limit to raise it")
+        else:
+            warn("no sitemap")
+        known = {u for u, _ in jobs}
+        jobs += [(u, "sitemap") for u in sm_urls if u not in known]
+
+    if not jobs:
+        return {"target": base, "robots": bool(body), "sitemaps": found, "patterns": patterns, "results": []}
+
+    info(f"probing {len(jobs)} urls")
 
     results = []
-    urls = [urljoin(base + "/", p.lstrip("/")) for p in paths]
     with ThreadPoolExecutor(max_workers=opts.threads) as pool:
-        for result in pool.map(scanner.probe, urls):
+        for result in pool.map(scanner.probe, jobs):
             if result is None:
                 continue
             if opts.match and result["status"] not in opts.match:
@@ -253,7 +337,7 @@ def scan(target, scanner, opts):
     if patterns and not QUIET:
         log("~", DIM, f"{len(patterns)} wildcard rules not probed: {' '.join(patterns[:5])}{' ...' if len(patterns) > 5 else ''}")
 
-    return {"target": base, "robots": bool(body), "sitemaps": sitemaps, "patterns": patterns, "results": results}
+    return {"target": base, "robots": bool(body), "sitemaps": found, "patterns": patterns, "results": results}
 
 
 def load_targets(opts):
@@ -279,6 +363,10 @@ def parse_args():
     p.add_argument("-l", "--list", help="file with one domain per line")
     p.add_argument("-w", "--wayback", action="store_true", help="also pull old robots.txt versions from archive.org")
     p.add_argument("--wayback-limit", type=int, default=20, help="max archived versions per domain (default 20)")
+    p.add_argument("--no-sitemap", action="store_true", help="skip sitemap discovery")
+    p.add_argument("--sitemap-limit", type=int, default=1000, help="max sitemap urls to probe per domain (default 1000)")
+    p.add_argument("--sitemap-max", type=int, default=50, help="max sitemap files to fetch per domain (default 50)")
+    p.add_argument("--all-hosts", action="store_true", help="probe sitemap urls outside the target domain")
     p.add_argument("-mc", "--match", type=parse_codes, help="only show these codes, e.g. 200,301-302")
     p.add_argument("-fc", "--filter", type=parse_codes, help="hide these codes, e.g. 404")
     p.add_argument("-t", "--threads", type=int, default=10, help="concurrent requests (default 10)")
