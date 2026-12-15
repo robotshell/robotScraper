@@ -3,65 +3,174 @@
   <a href="https://github.com/robotshell/robotScraper"><img src="https://i.ibb.co/41MDdWD/robotscraper.png" alt="robotScraper" style="width:100%"></a>
 </h1>
 
-## Description
+# robotScraper
 
-RobotScraper is an open-source tool designed to scrape and analyze both the `robots.txt` and `sitemap.xml` files of a specified domain. This Python script helps in identifying directories and pages that are allowed or disallowed by the `robots.txt` file, as well as all URLs listed in the `sitemap.xml` file. Results can be saved to output files for further analysis. It is useful for web security researchers, SEO analysts, and anyone interested in examining the structure and access rules of a website.
+**robotScraper** is a robots.txt recon tool built for Bug Bounty hunters and penetration testers.
 
-## Requirements
+It pulls the robots.txt of one or many targets, extracts every Allow and Disallow rule, probes each path and tells you which ones are actually alive, redirecting or forbidden.
 
-- Python 3.x
-- `requests` package
-- `beautifulsoup4` package
-- `xml.etree.ElementTree` (included in Python standard library)
+robotScraper focuses on **paths that respond**, not on dumping a text file you could read in the browser
 
-## Installation
+---
 
-1. Clone the repository:
-    ```sh
-    git clone https://github.com/robotshell/robotScraper
-    cd robotScraper
-    ```
+## 🚀 Features
 
-2. Install the required Python packages:
-    ```sh
-    pip install requests beautifulsoup4
-    ```
+- Single target, multiple targets from file or stdin
+- Allow, Disallow and Sitemap extraction with comment handling
+- Concurrent probing of every path (--threads)
+- Status code, response size and redirect location for each path
+- Historical robots.txt versions from the Wayback Machine (--wayback)
+- Wildcard rules (*, $) reported separately instead of probed blindly
+- Status code matching and filtering (-mc, -fc)
+- Automatic HTTPS to HTTP fallback
+- Custom headers, user agent and proxy support
+- TLS verification bypass for internal or lab targets (-k)
+- Plain text or JSON export
+- Quiet mode with clean stdout for piping into other tools
 
-## Usage
+---
 
-To run the RobotScraper, you can use the following command syntax:
+## 🧠 Why robots.txt?
 
-```sh
-python robotScraper.py -d domain [-s output.txt] [-m mode]
+robots.txt tells search engines which parts of a site they should not index, and that is often exactly the list of places an attacker wants to look at.
+
+Admin panels, backups, staging folders, internal APIs and old endpoints end up there because someone wanted to hide them from Google, not because they were protected.
+
+Old versions are even more interesting: paths removed from the current file are frequently still deployed and forgotten.
+
+robotScraper detects:
+
+- Hidden paths that return 200
+
+- Forbidden paths (401/403) worth testing for access control bypasses
+
+- Redirects that reveal login portals or internal hosts
+
+- Paths that only appeared in archived versions of the file
+---
+
+## 📦 Installation
+
+```bash
+git clone https://github.com/robotshell/robotScraper.git
+cd robotScraper
+pip install -r requirements.txt
 ```
 
-### Parameters
+Python 3.9 or newer is required.
 
-- `-d, --domain`: Specifies the target domain to analyze
-- `-s, --save`: Enable saving output and specify the output file for robots.txt results
-- `-m, --mode`: Specify the mode: `robots` (default) or `sitemap`
-
-### Examples
-
-```sh
-# Check both robots.txt and sitemap.xml (sitemap results saved to sitemap.txt)
-python robotScraper.py -d example.com
-
-# Check only robots.txt and save results to output.txt
-python robotScraper.py -d example.com -s output.txt
-
-# Check only sitemap.xml and save results to urls.txt
-python robotScraper.py -d example.com -m sitemap -s urls.txt
+## ⚙️ Usage
+Scan a single target
+```bash
+python3 robotscraper.py -d target.com
 ```
 
-### Features
+Scan multiple targets
+```bash
+python3 robotscraper.py -l targets.txt
+```
 
-- Extracts and analyzes all entries from robots.txt
-- Extracts all URLs from sitemap.xml, including nested sitemaps
-- Verifies the accessibility of found URLs
-- Handles SSL certificate verification issues
-- Color-coded terminal output for better readability
-- Saves results to specified output files
+Include archived versions from the Wayback Machine
+```bash
+python3 robotscraper.py -d target.com --wayback
+```
+- --wayback → Downloads every unique robots.txt snapshot stored in archive.org
 
-# Disclaimer
-This tool is intended for educational and research purposes only. The author and contributors are not responsible for any misuse of this tool. Users are advised to use this tool responsibly and only on systems for which they have explicit permission. Unauthorized access to systems, networks, or data is illegal and unethical. Always obtain proper authorization before conducting any kind of activities that could impact other users or systems.
+- Rules from all versions are merged and deduplicated before probing
+
+- --wayback-limit controls how many snapshots are fetched (default 20, newest first)
+
+Only show interesting responses
+```bash
+python3 robotscraper.py -l targets.txt -mc 200,401,403
+```
+
+Go through Burp with a session cookie
+```bash
+python3 robotscraper.py -d target.com -p http://127.0.0.1:8080 -k -H "Cookie: session=xxxx"
+```
+
+JSON output
+```bash
+python3 robotscraper.py -d target.com --wayback -o report.json --json
+```
+
+Pipe into other tools
+```bash
+cat targets.txt | python3 robotscraper.py -q -mc 200 | nuclei -silent
+```
+
+## 🛠️ Options
+```
+-d, --domain DOMAIN       domain or url, can be repeated
+-l, --list LIST           file with one domain per line
+-w, --wayback             also pull old robots.txt versions from archive.org
+--wayback-limit N         max archived versions per domain (default 20)
+-mc, --match CODES        only show these codes, e.g. 200,301-302
+-fc, --filter CODES       hide these codes, e.g. 404
+-t, --threads N           concurrent requests (default 10)
+-H, --header HEADER       extra header, can be repeated
+-ua, --user-agent UA      custom user agent
+-p, --proxy PROXY         http or socks5 proxy
+-k, --insecure            skip tls verification
+--no-fallback             don't retry over http
+--timeout N               request timeout (default 10)
+-o, -s, --output FILE     save results to file
+--json                    save output as json
+-q, --quiet               print only urls
+-v, --version             show version
+```
+
+## 🔍 Example Output
+```bash
+  robotScraper v2.0.0
+  robots.txt paths to live urls · github.com/robotshell
+
+[*] https://target.com
+[+] robots.txt found
+[+] 6 archived versions from the wayback machine
+[*] 14 rules (2 allow, 12 disallow), probing 12 paths
+[~] sitemap https://target.com/sitemap.xml
+[200] https://target.com/backup/ 2048b
+[403] https://target.com/admin/ 162b
+[302] https://target.com/staging/ 0b -> https://sso.target.com/login
+[404] https://target.com/old-api/ 1245b
+[~] 2 wildcard rules not probed: /*.bak$ /*?sessionid=
+```
+
+If the target has no robots.txt:
+
+```
+[!] no robots.txt
+```
+
+## 📐 Probe Logic
+A path is probed when:
+
+- It comes from an Allow or Disallow rule in the current or an archived robots.txt
+
+- It is a concrete path, not the root and not a wildcard pattern
+
+- Trailing * and $ are stripped first, so /admin/* becomes /admin/
+
+robotScraper does NOT:
+
+- Follow redirects, so you see where each path really points
+
+- Treat HTML error pages served as robots.txt as valid files
+
+- Probe the same path twice
+
+- Mix logs with results on stdout
+
+## 📜 License
+MIT License
+
+## 🛡️ Responsible Usage
+
+This tool is intended for:
+- Authorized security testing.
+- Bug bounty programs within scope.
+- Research environments.
+
+Important: Do not access or exploit restricted paths found with this tool without authorization. Always follow responsible disclosure policies.
